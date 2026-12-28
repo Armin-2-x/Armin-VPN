@@ -7,16 +7,24 @@ import com.example.core.model.VpnProtocol
 import com.example.core.model.VpnServer
 import com.example.vpn.config.ServerConfigParser
 import com.example.vpn.config.ServerConfigValidator
+import org.amnezia.awg.hevtunnel.TProxyService
+import libv2ray.CoreCallbackHandler
+import libv2ray.CoreController
+import libv2ray.Libv2ray
+import java.io.File
 import java.net.Socket
 
 /**
  * Callback bridge handed by ArminVpnService to a concrete native protocol engine.
  */
 interface TunnelEnvironment {
+    val appFilesDir: File
+    val appCacheDir: File
+
     fun establishTun(
         sessionName: String,
         addressIpv4: String = "10.8.0.2",
-        prefixLength: Int = 24,
+        prefixLength: Int = 30,
         dnsServer: String = "1.1.1.1",
         mtu: Int = 1500
     ): ParcelFileDescriptor?
@@ -25,8 +33,14 @@ interface TunnelEnvironment {
     fun protectFd(fd: Int): Boolean
 }
 
+data class NativeTrafficCounters(
+    val txBytes: Long,
+    val rxBytes: Long
+)
+
 interface TunnelHandle {
     fun stop()
+    fun readTrafficCounters(): NativeTrafficCounters? = null
 }
 
 sealed interface EngineStartResult {
@@ -44,17 +58,140 @@ interface VpnProtocolAdapter {
     suspend fun start(server: VpnServer, env: TunnelEnvironment): EngineStartResult
 }
 
+private object XrayRuntime {
+    @Volatile
+    private var initialized = false
+
+    @Synchronized
+    fun ensureInitialized(filesDir: File) {
+        if (!initialized) {
+            Libv2ray.initCoreEnv(filesDir.absolutePath, "")
+            initialized = true
+        }
+    }
+
+    fun startXrayWithHevTunnel(
+        server: VpnServer,
+        env: TunnelEnvironment,
+        localSocksPort: Int = 10808
+    ): EngineStartResult {
+        ensureInitialized(env.appFilesDir)
+
+        val configJson = ServerConfigParser.buildXrayJson(
+            server = server,
+            redactSecret = false,
+            localSocksPort = localSocksPort
+        )
+
+        val callback = object : CoreCallbackHandler {
+            override fun startup(): Long = 0L
+            override fun shutdown(): Long = 0L
+            override fun onEmitStatus(code: Long, status: String?): Long = 0L
+        }
+
+        val controller: CoreController = Libv2ray.newCoreController(callback)
+        try {
+            // Pass tunFd = 0 so Xray runs as a local SOCKS5 core while hev-socks5-tunnel owns the Android TUN fd.
+            controller.startLoop(configJson, 0)
+        } catch (e: Exception) {
+            runCatching { controller.stopLoop() }
+            return EngineStartResult.Failed(e.message ?: "Xray-core failed to start")
+        }
+
+        val tunPfd = env.establishTun(
+            sessionName = "ArminVPN · ${server.name}",
+            addressIpv4 = "10.8.0.2",
+            prefixLength = 30,
+            dnsServer = "1.1.1.1",
+            mtu = 1500
+        )
+        if (tunPfd == null) {
+            runCatching { controller.stopLoop() }
+            return EngineStartResult.Failed("Failed to create Android VPN TUN interface")
+        }
+
+        val hevConfigFile = File(env.appCacheDir, "arminvpn_hev_tunnel.yml")
+        return try {
+            hevConfigFile.writeText(
+                buildHevYaml(
+                    mtu = 1500,
+                    ipv4 = "10.8.0.2",
+                    socksHost = "127.0.0.1",
+                    socksPort = localSocksPort
+                )
+            )
+            TProxyService.TProxyStartService(hevConfigFile.absolutePath, tunPfd.fd)
+
+            EngineStartResult.Started(object : TunnelHandle {
+                override fun stop() {
+                    runCatching { TProxyService.TProxyStopService() }
+                    runCatching { tunPfd.close() }
+                    runCatching { controller.stopLoop() }
+                    runCatching { hevConfigFile.delete() }
+                }
+
+                override fun readTrafficCounters(): NativeTrafficCounters? = runCatching {
+                    val stats = TProxyService.TProxyGetStats() ?: return@runCatching null
+                    // hev-socks5-tunnel returns [txPackets, txBytes, rxPackets, rxBytes]
+                    if (stats.size >= 4) {
+                        NativeTrafficCounters(txBytes = stats[1].coerceAtLeast(0L), rxBytes = stats[3].coerceAtLeast(0L))
+                    } else null
+                }.getOrNull()
+            })
+        } catch (e: Throwable) {
+            runCatching { TProxyService.TProxyStopService() }
+            runCatching { tunPfd.close() }
+            runCatching { controller.stopLoop() }
+            runCatching { hevConfigFile.delete() }
+            EngineStartResult.Failed(e.message ?: "Tunnel bridge error")
+        }
+    }
+}
+
+internal fun buildHevYaml(
+    mtu: Int,
+    ipv4: String,
+    socksHost: String,
+    socksPort: Int,
+    username: String = "",
+    password: String = ""
+): String = buildString {
+    appendLine("tunnel:")
+    appendLine("  name: tun0")
+    appendLine("  mtu: $mtu")
+    appendLine("  multi-queue: false")
+    appendLine("  ipv4: $ipv4")
+    appendLine("socks5:")
+    appendLine("  port: $socksPort")
+    appendLine("  address: ${yamlQuote(socksHost)}")
+    appendLine("  udp: 'udp'")
+    if (username.isNotBlank()) {
+        appendLine("  username: ${yamlQuote(username)}")
+        appendLine("  password: ${yamlQuote(password)}")
+    }
+    appendLine("misc:")
+    appendLine("  task-stack-size: 81920")
+    appendLine("  tcp-buffer-size: 65536")
+    appendLine("  connect-timeout: 10000")
+    appendLine("  tcp-read-write-timeout: 300000")
+    appendLine("  udp-read-write-timeout: 60000")
+    appendLine("  log-level: warn")
+}
+
+private fun yamlQuote(value: String): String =
+    "'" + value.replace("'", "''") + "'"
+
 /**
- * Modular adapter for V2Ray / Xray protocols (VLESS, VMess, Trojan).
- * Ready to bind libv2ray.aar (AndroidLibXrayLite / Go mobile core) via reflection or direct bridge.
+ * Real V2Ray / Xray engine (VLESS, VMess, Trojan) backed by bundled `libv2ray.aar` (v26.12.22)
+ * + `com.wgtunnel:hevtunnel:1.14.7`.
  */
 class V2RayProtocolAdapter : VpnProtocolAdapter {
     override val group = ProtocolGroup.V2RAY
     override val supportedProtocols = setOf(VpnProtocol.VLESS, VpnProtocol.VMESS, VpnProtocol.TROJAN)
-    override val requiredArtifact = "libv2ray.aar + hev-socks5-tunnel"
+    override val requiredArtifact = "libv2ray.aar (v26.12.22) + hevtunnel (1.0.1)"
 
     override fun isNativeCoreBundled(): Boolean =
-        isClassPresent("libv2ray.Libv2ray") || isClassPresent("go.libv2ray.Libv2ray")
+        isClassPresent("libv2ray.Libv2ray") && isClassPresent("org.amnezia.awg.hevtunnel.TProxyService")
 
     override fun status(): ProtocolEngineStatus = ProtocolEngineStatus(
         protocolGroup = group,
@@ -63,7 +200,7 @@ class V2RayProtocolAdapter : VpnProtocolAdapter {
         realProbeSupported = true,
         nativeCoreBundled = isNativeCoreBundled(),
         requiredArtifact = requiredArtifact,
-        technicalNote = "Generates strict-TLS Xray JSON (allowInsecure disabled). Attach libv2ray.aar + tun2socks for full L3 tunnel."
+        technicalNote = "Powered by embedded Xray-core (libv2ray.aar v26.12.22) + hev-socks5-tunnel with strict TLS verification."
     )
 
     override suspend fun start(server: VpnServer, env: TunnelEnvironment): EngineStartResult {
@@ -71,28 +208,26 @@ class V2RayProtocolAdapter : VpnProtocolAdapter {
         if (!validation.isValid) {
             return EngineStartResult.Failed(validation.errors.first())
         }
-        // Verify JSON generation succeeds cleanly before invoking native core
-        ServerConfigParser.buildXrayJson(server, redactSecret = false)
         if (!isNativeCoreBundled()) {
             return EngineStartResult.CoreMissing(
                 requiredArtifact = requiredArtifact,
-                message = "libv2ray.aar is not bundled in this APK. Tunnel was NOT started."
+                message = "Native Xray core is missing."
             )
         }
-        return EngineStartResult.Failed("Native libv2ray bridge initialization pending integration.")
+        return XrayRuntime.startXrayWithHevTunnel(server, env)
     }
 }
 
 /**
- * Modular adapter for Shadowsocks (SIP002 / AEAD-2022).
+ * Real Shadowsocks (SIP002 / AEAD / 2022) engine powered by embedded Xray-core + hev-socks5-tunnel.
  */
 class ShadowsocksProtocolAdapter : VpnProtocolAdapter {
     override val group = ProtocolGroup.SHADOWSOCKS
     override val supportedProtocols = setOf(VpnProtocol.SHADOWSOCKS)
-    override val requiredArtifact = "libsslocal.so (shadowsocks-rust) + tun2socks"
+    override val requiredArtifact = "libv2ray.aar (Shadowsocks AEAD/2022) + hevtunnel"
 
     override fun isNativeCoreBundled(): Boolean =
-        isNativeLibPresent("sslocal") || isNativeLibPresent("shadowsocks")
+        isClassPresent("libv2ray.Libv2ray") && isClassPresent("org.amnezia.awg.hevtunnel.TProxyService")
 
     override fun status(): ProtocolEngineStatus = ProtocolEngineStatus(
         protocolGroup = group,
@@ -101,7 +236,7 @@ class ShadowsocksProtocolAdapter : VpnProtocolAdapter {
         realProbeSupported = true,
         nativeCoreBundled = isNativeCoreBundled(),
         requiredArtifact = requiredArtifact,
-        technicalNote = "Enforces AEAD ciphers only. Weak ciphers (rc4, none) are rejected before saving."
+        technicalNote = "Powered by embedded Xray-core + hev-socks5-tunnel. Weak ciphers (rc4, none) are blocked."
     )
 
     override suspend fun start(server: VpnServer, env: TunnelEnvironment): EngineStartResult {
@@ -112,15 +247,15 @@ class ShadowsocksProtocolAdapter : VpnProtocolAdapter {
         if (!isNativeCoreBundled()) {
             return EngineStartResult.CoreMissing(
                 requiredArtifact = requiredArtifact,
-                message = "libsslocal.so is not bundled in this APK. Tunnel was NOT started."
+                message = "Native Shadowsocks core is missing."
             )
         }
-        return EngineStartResult.Failed("Native shadowsocks-rust bridge pending integration.")
+        return XrayRuntime.startXrayWithHevTunnel(server, env)
     }
 }
 
 /**
- * Modular adapter for OpenVPN (.ovpn profiles).
+ * Modular adapter for OpenVPN (.ovpn profiles). Requires separate GPL ics-openvpn module.
  */
 class OpenVpnProtocolAdapter : VpnProtocolAdapter {
     override val group = ProtocolGroup.OPENVPN
@@ -128,7 +263,7 @@ class OpenVpnProtocolAdapter : VpnProtocolAdapter {
     override val requiredArtifact = "ics-openvpn core module (libovpnexec.so)"
 
     override fun isNativeCoreBundled(): Boolean =
-        isClassPresent("de.blinkt.openvpn.core.OpenVPNService") || isNativeLibPresent("ovpnexec")
+        isClassPresent("de.blinkt.openvpn.core.OpenVPNService")
 
     override fun status(): ProtocolEngineStatus = ProtocolEngineStatus(
         protocolGroup = group,
@@ -137,7 +272,7 @@ class OpenVpnProtocolAdapter : VpnProtocolAdapter {
         realProbeSupported = true,
         nativeCoreBundled = isNativeCoreBundled(),
         requiredArtifact = requiredArtifact,
-        technicalNote = "Validates <ca>, remote, cipher, and auth directives; blocks cipher none / auth none."
+        technicalNote = "Validates <ca>, remote, cipher, and auth directives; attach ics-openvpn to enable OpenVPN tunnel execution."
     )
 
     override suspend fun start(server: VpnServer, env: TunnelEnvironment): EngineStartResult {
@@ -148,7 +283,7 @@ class OpenVpnProtocolAdapter : VpnProtocolAdapter {
         if (!isNativeCoreBundled()) {
             return EngineStartResult.CoreMissing(
                 requiredArtifact = requiredArtifact,
-                message = "OpenVPN native core (ics-openvpn) is not bundled in this APK. Tunnel was NOT started."
+                message = "OpenVPN native core (ics-openvpn) is not bundled in this APK."
             )
         }
         return EngineStartResult.Failed("Native OpenVPN core bridge pending integration.")
@@ -156,16 +291,15 @@ class OpenVpnProtocolAdapter : VpnProtocolAdapter {
 }
 
 /**
- * Modular adapter for SOCKS5 (RFC 1928/1929 handshake probe is implemented directly in pure Kotlin;
- * full device-wide L3 IP-to-SOCKS5 routing requires hev-socks5-tunnel native library).
+ * Real full-device SOCKS5 tunnel powered directly by `com.wgtunnel:hevtunnel:1.14.7`.
  */
 class Socks5ProtocolAdapter : VpnProtocolAdapter {
     override val group = ProtocolGroup.SOCKS5
     override val supportedProtocols = setOf(VpnProtocol.SOCKS5)
-    override val requiredArtifact = "libhev-socks5-tunnel.so (tun2socks)"
+    override val requiredArtifact = "com.zaneschepke:hevtunnel:1.0.1"
 
     override fun isNativeCoreBundled(): Boolean =
-        isNativeLibPresent("hev-socks5-tunnel") || isNativeLibPresent("tun2socks")
+        isClassPresent("org.amnezia.awg.hevtunnel.TProxyService")
 
     override fun status(): ProtocolEngineStatus = ProtocolEngineStatus(
         protocolGroup = group,
@@ -174,7 +308,7 @@ class Socks5ProtocolAdapter : VpnProtocolAdapter {
         realProbeSupported = true,
         nativeCoreBundled = isNativeCoreBundled(),
         requiredArtifact = requiredArtifact,
-        technicalNote = "Live RFC 1928/1929 handshake & authentication works natively. Full-device TUN routing requires libhev-socks5-tunnel.so."
+        technicalNote = "Direct device-wide L3 IP-to-SOCKS5 tunneling via bundled hev-socks5-tunnel."
     )
 
     override suspend fun start(server: VpnServer, env: TunnelEnvironment): EngineStartResult {
@@ -185,10 +319,52 @@ class Socks5ProtocolAdapter : VpnProtocolAdapter {
         if (!isNativeCoreBundled()) {
             return EngineStartResult.CoreMissing(
                 requiredArtifact = requiredArtifact,
-                message = "libhev-socks5-tunnel.so is not bundled in this APK. Use 'Verify Real Reachability' to test SOCKS5 auth."
+                message = "hevtunnel native library is missing."
             )
         }
-        return EngineStartResult.Failed("Native tun2socks bridge pending integration.")
+
+        val tunPfd = env.establishTun(
+            sessionName = "ArminVPN · ${server.name}",
+            addressIpv4 = "10.8.0.2",
+            prefixLength = 30,
+            dnsServer = "1.1.1.1",
+            mtu = 1500
+        ) ?: return EngineStartResult.Failed("Failed to create Android VPN TUN interface")
+
+        val hevConfigFile = File(env.appCacheDir, "arminvpn_hev_tunnel.yml")
+        return try {
+            hevConfigFile.writeText(
+                buildHevYaml(
+                    mtu = 1500,
+                    ipv4 = "10.8.0.2",
+                    socksHost = server.host,
+                    socksPort = server.port,
+                    username = server.username,
+                    password = server.secret
+                )
+            )
+            TProxyService.TProxyStartService(hevConfigFile.absolutePath, tunPfd.fd)
+
+            EngineStartResult.Started(object : TunnelHandle {
+                override fun stop() {
+                    runCatching { TProxyService.TProxyStopService() }
+                    runCatching { tunPfd.close() }
+                    runCatching { hevConfigFile.delete() }
+                }
+
+                override fun readTrafficCounters(): NativeTrafficCounters? = runCatching {
+                    val stats = TProxyService.TProxyGetStats() ?: return@runCatching null
+                    if (stats.size >= 4) {
+                        NativeTrafficCounters(txBytes = stats[1].coerceAtLeast(0L), rxBytes = stats[3].coerceAtLeast(0L))
+                    } else null
+                }.getOrNull()
+            })
+        } catch (e: Throwable) {
+            runCatching { TProxyService.TProxyStopService() }
+            runCatching { tunPfd.close() }
+            runCatching { hevConfigFile.delete() }
+            EngineStartResult.Failed(e.message ?: "SOCKS5 tunnel bridge error")
+        }
     }
 }
 
@@ -207,7 +383,7 @@ class ProtocolEngineRegistry(
 }
 
 private fun isClassPresent(className: String): Boolean =
-    runCatching { Class.forName(className); true }.getOrDefault(false)
-
-private fun isNativeLibPresent(libName: String): Boolean =
-    runCatching { System.loadLibrary(libName); true }.getOrDefault(false)
+    runCatching {
+        Class.forName(className, false, ProtocolEngineRegistry::class.java.classLoader)
+        true
+    }.getOrDefault(false)

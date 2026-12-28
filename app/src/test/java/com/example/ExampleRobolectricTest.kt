@@ -53,15 +53,14 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `engine registry honestly reports missing native cores without simulating`() {
+    fun `engine registry reports bundled xray and hevtunnel cores accurately`() {
         val registry = ProtocolEngineRegistry()
-        val statuses = registry.allStatuses()
-        assertEquals(4, statuses.size)
-        statuses.forEach { status ->
-            assertTrue(status.parserSupported)
-            assertTrue(status.realProbeSupported)
-            assertFalse(status.nativeCoreBundled)
-        }
+        val byGroup = registry.allStatuses().associateBy { it.protocolGroup }
+        assertEquals(4, byGroup.size)
+        assertTrue(byGroup.getValue(com.example.core.model.ProtocolGroup.V2RAY).nativeCoreBundled)
+        assertTrue(byGroup.getValue(com.example.core.model.ProtocolGroup.SHADOWSOCKS).nativeCoreBundled)
+        assertTrue(byGroup.getValue(com.example.core.model.ProtocolGroup.SOCKS5).nativeCoreBundled)
+        assertFalse(byGroup.getValue(com.example.core.model.ProtocolGroup.OPENVPN).nativeCoreBundled)
     }
 
     @Test

@@ -91,6 +91,23 @@ data class VpnServer(
         get() = listOf(city, countryCode.uppercase()).filter { it.isNotBlank() }.joinToString(", ")
 }
 
+/**
+ * Rich Xray/V2Ray outbound parameters parsed directly from raw URI at runtime so existing
+ * Room DB records automatically benefit from new fields without requiring schema migration.
+ */
+data class V2RayExtraParams(
+    val flow: String = "",
+    val encryption: String = "none",
+    val fingerprint: String = "",
+    val alpn: List<String> = emptyList(),
+    val wsHost: String = "",
+    val headerType: String = "",
+    val spiderX: String = "",
+    val mode: String = "",
+    val alterId: Int = 0,
+    val vmessSecurity: String = "auto"
+)
+
 data class SubscriptionSource(
     val id: String,
     val name: String,

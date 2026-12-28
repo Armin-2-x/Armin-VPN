@@ -35,15 +35,16 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.io.File
 import java.net.Socket
 
 /**
  * Production Android VpnService managing:
+ * - Real Xray-core (libv2ray.aar) + hev-socks5-tunnel native packet routing
  * - Foreground service lifecycle and persistent notification (with Disconnect action)
  * - ConnectivityManager.NetworkCallback for real network drop / recovery handling
- * - Real TUN interface establishment hook (TunnelEnvironment)
- * - Real TrafficStats telemetry sampling during active tunnel sessions
- * - Honest refusal to fake a connected state when a native protocol core is absent
+ * - Real TUN packet counter metering (from hev-socks5-tunnel, with TrafficStats fallback)
+ * - Honest refusal to fake a connected state for unbundled cores (e.g. OpenVPN)
  */
 class ArminVpnService : VpnService(), TunnelEnvironment {
 
@@ -56,6 +57,12 @@ class ArminVpnService : VpnService(), TunnelEnvironment {
     private var networkCallbackRegistered = false
     private var notificationsEnabled = true
     private var reconnectGuardEnabled = true
+
+    override val appFilesDir: File
+        get() = applicationContext.filesDir
+
+    override val appCacheDir: File
+        get() = applicationContext.cacheDir
 
     private val connectivityManager by lazy {
         getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
@@ -146,6 +153,11 @@ class ArminVpnService : VpnService(), TunnelEnvironment {
         VpnSessionManager.updateState(ConnectionState.Connecting(server.name, server.protocol))
         updateNotification(getString(R.string.notif_title_connecting), "${server.name} · ${server.protocol.displayName}")
 
+        // Stop any previously active handle cleanly before establishing a new tunnel
+        runCatching { activeTunnelHandle?.stop() }
+        activeTunnelHandle = null
+        closeTunSafely()
+
         val container = (application as ArminVpnApplication).container
         val adapter = container.engineRegistry.adapterFor(server.protocol)
 
@@ -206,6 +218,11 @@ class ArminVpnService : VpnService(), TunnelEnvironment {
             .addAddress(addressIpv4, prefixLength)
             .addRoute("0.0.0.0", 0)
             .addDnsServer(dnsServer)
+            .addDnsServer("8.8.8.8")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            builder.setMetered(false)
+        }
+        // Exclude ArminVPN's own UID so outbound Xray/SOCKS5 sockets never loop into the TUN.
         runCatching { builder.addDisallowedApplication(packageName) }
         return builder.establish().also { tunInterface = it }
     }
@@ -219,26 +236,34 @@ class ArminVpnService : VpnService(), TunnelEnvironment {
         val uid = Process.myUid()
         val baselineTx = TrafficStats.getUidTxBytes(uid).takeIf { it >= 0 } ?: 0L
         val baselineRx = TrafficStats.getUidRxBytes(uid).takeIf { it >= 0 } ?: 0L
-        var prevTx = baselineTx
-        var prevRx = baselineRx
+        var prevTx = 0L
+        var prevRx = 0L
 
         telemetryJob = serviceScope.launch {
             while (isActive) {
                 delay(1_000L)
-                val nowTx = TrafficStats.getUidTxBytes(uid).takeIf { it >= 0 } ?: prevTx
-                val nowRx = TrafficStats.getUidRxBytes(uid).takeIf { it >= 0 } ?: prevRx
+                val nativeCounters = activeTunnelHandle?.readTrafficCounters()
+                val totalTx: Long
+                val totalRx: Long
+                if (nativeCounters != null) {
+                    totalTx = nativeCounters.txBytes
+                    totalRx = nativeCounters.rxBytes
+                } else {
+                    totalTx = ((TrafficStats.getUidTxBytes(uid).takeIf { it >= 0 } ?: baselineTx) - baselineTx).coerceAtLeast(0L)
+                    totalRx = ((TrafficStats.getUidRxBytes(uid).takeIf { it >= 0 } ?: baselineRx) - baselineRx).coerceAtLeast(0L)
+                }
                 val durationSec = ((SystemClock.elapsedRealtime() - startedAtElapsedMs) / 1_000L).coerceAtLeast(0L)
                 VpnSessionManager.updateTelemetry(
                     TrafficTelemetry(
                         durationSeconds = durationSec,
-                        txBytesPerSec = (nowTx - prevTx).coerceAtLeast(0L),
-                        rxBytesPerSec = (nowRx - prevRx).coerceAtLeast(0L),
-                        totalTxBytes = (nowTx - baselineTx).coerceAtLeast(0L),
-                        totalRxBytes = (nowRx - baselineRx).coerceAtLeast(0L)
+                        txBytesPerSec = (totalTx - prevTx).coerceAtLeast(0L),
+                        rxBytesPerSec = (totalRx - prevRx).coerceAtLeast(0L),
+                        totalTxBytes = totalTx,
+                        totalRxBytes = totalRx
                     )
                 )
-                prevTx = nowTx
-                prevRx = nowRx
+                prevTx = totalTx
+                prevRx = totalRx
             }
         }
     }
@@ -272,6 +297,7 @@ class ArminVpnService : VpnService(), TunnelEnvironment {
         connectJob?.cancel()
         telemetryJob?.cancel()
         runCatching { activeTunnelHandle?.stop() }
+        activeTunnelHandle = null
         closeTunSafely()
         serviceScope.cancel()
         super.onDestroy()

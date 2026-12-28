@@ -48,17 +48,20 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
@@ -67,6 +70,7 @@ import com.example.core.model.ServerAvailability
 import com.example.core.model.VpnServer
 import com.example.ui.ArminVpnUiState
 import com.example.ui.theme.ArminMonoStyle
+import com.example.vpn.config.ServerConfigParser
 
 @Composable
 fun ServersScreen(
@@ -388,8 +392,11 @@ private fun ServerRowCard(
                     modifier = Modifier.size(42.dp)
                 ) {
                     Box(contentAlignment = Alignment.Center) {
+                        val code = remember(server.countryCode, server.name) {
+                            server.countryCode.ifBlank { ServerConfigParser.extractCountryCode(server.name) }.ifBlank { "--" }
+                        }
                         Text(
-                            text = server.countryCode.ifBlank { "--" }.uppercase(),
+                            text = code.uppercase(),
                             style = ArminMonoStyle.copy(fontSize = 13.sp, fontWeight = FontWeight.SemiBold),
                             color = MaterialTheme.colorScheme.primary
                         )
@@ -422,19 +429,15 @@ private fun ServerRowCard(
                         }
                     }
                     Spacer(modifier = Modifier.height(2.dp))
-                    Text(
-                        text = buildString {
-                            append(server.protocol.displayName)
-                            append(" · ")
-                            append(server.host)
-                            append(":")
-                            append(server.port)
-                        },
-                        style = ArminMonoStyle.copy(fontSize = 11.sp),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                        Text(
+                            text = "${server.protocol.displayName} · ${server.host}:${server.port}",
+                            style = ArminMonoStyle.copy(fontSize = 11.sp),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
                 IconButton(onClick = onToggleFavorite) {
                     Icon(

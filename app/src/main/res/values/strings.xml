@@ -171,13 +171,13 @@
 
     <!-- Engines Diagnostics -->
     <string name="engines_title">ماژول‌های پروتکل</string>
-    <string name="engines_subtitle">معماری ماژولار ArminVPN هر پروتکل را از لایه رابط کاربری جدا می‌کند. تا زمانی که کتابخانه بومی معتبر در APK قرار نگرفته باشد، وضعیت اتصال شبیه‌سازی نمی‌شود.</string>
+    <string name="engines_subtitle">هسته بومی Xray-core (VLESS · VMess · Trojan · Shadowsocks) و hev-socks5-tunnel (SOCKS5) در این بیلد فعال هستند. پروتکل OpenVPN همچنان نیازمند ماژول مجزای ics-openvpn است.</string>
     <string name="engines_parser_ready">تجزیه‌گر و اعتبارسنج</string>
     <string name="engines_probe_ready">تست اتصال و تأخیر واقعی</string>
     <string name="engines_core_status">هسته تونل بومی</string>
     <string name="engines_ready">فعال</string>
     <string name="engines_missing">نیازمند اتصال کتابخانه</string>
-    <string name="engines_integration_note">راهنمای اتصال libv2ray.aar، ics-openvpn، shadowsocks-rust و hev-socks5-tunnel در فایل docs/NATIVE_CORES.md موجود است.</string>
+    <string name="engines_integration_note">هسته libv2ray.aar (نسخه v26.12.22) و com.zaneschepke:hevtunnel:1.0.1 متصل هستند. راهنمای اتصال OpenVPN در docs/NATIVE_CORES.md قرار دارد.</string>
 
     <!-- Notification -->
     <string name="notif_channel_name">وضعیت اتصال VPN</string>

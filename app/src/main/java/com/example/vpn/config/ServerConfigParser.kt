@@ -1,5 +1,6 @@
 package com.example.vpn.config
 
+import com.example.core.model.V2RayExtraParams
 import com.example.core.model.VpnProtocol
 import com.example.core.model.VpnServer
 import com.squareup.moshi.Moshi
@@ -20,6 +21,33 @@ object ServerConfigParser {
     private val moshi = Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build()
     private val mapAdapter = moshi.adapter<Map<String, Any?>>(
         Types.newParameterizedType(Map::class.java, String::class.java, Any::class.java)
+    )
+
+    private val COUNTRY_NAME_TO_ISO = mapOf(
+        "germany" to "DE", "frankfurt" to "DE", "munich" to "DE", "berlin" to "DE",
+        "netherlands" to "NL", "amsterdam" to "NL",
+        "finland" to "FI", "helsinki" to "FI",
+        "sweden" to "SE", "stockholm" to "SE",
+        "france" to "FR", "paris" to "FR",
+        "united kingdom" to "GB", "london" to "GB", "england" to "GB",
+        "united states" to "US", "usa" to "US", "new york" to "US", "los angeles" to "US",
+        "canada" to "CA", "toronto" to "CA",
+        "switzerland" to "CH", "zurich" to "CH",
+        "austria" to "AT", "vienna" to "AT",
+        "turkey" to "TR", "istanbul" to "TR",
+        "japan" to "JP", "tokyo" to "JP",
+        "singapore" to "SG",
+        "uae" to "AE", "dubai" to "AE",
+        "poland" to "PL", "warsaw" to "PL",
+        "italy" to "IT", "milan" to "IT",
+        "spain" to "ES", "madrid" to "ES",
+        "romania" to "RO", "bucharest" to "RO",
+        "norway" to "NO", "oslo" to "NO",
+        "denmark" to "DK", "copenhagen" to "DK",
+        "czech" to "CZ", "prague" to "CZ",
+        "russia" to "RU", "moscow" to "RU",
+        "ireland" to "IE", "dublin" to "IE",
+        "belgium" to "BE", "brussels" to "BE"
     )
 
     fun parse(rawInput: String, subscriptionId: String? = null): Result<VpnServer> {
@@ -44,17 +72,23 @@ object ServerConfigParser {
     }
 
     private fun parseVless(raw: String, subscriptionId: String?): VpnServer {
-        val uri = URI(raw)
+        val uri = URI(sanitizeUriForJava(raw))
         val uuid = urlDecode(uri.rawUserInfo.orEmpty())
-        val host = uri.host?.trim().orEmpty()
+        val host = uri.host?.trim().orEmpty().removeSurrounding("[", "]")
         val port = uri.port.takeIf { it > 0 } ?: 443
         val params = parseQueryParams(uri.rawQuery)
         val security = params["security"].orEmpty().lowercase()
-        val tlsEnabled = security == "tls" || security == "reality" || port == 443
-        val name = urlDecode(uri.rawFragment.orEmpty()).ifBlank { "VLESS · $host" }
+        val tlsEnabled = when (security) {
+            "none", "plain" -> false
+            "tls", "reality", "xtls" -> true
+            else -> port == 443
+        }
+        val name = extractFragment(raw).ifBlank { "VLESS · $host" }
         val transport = params["type"]?.lowercase().orEmpty().ifBlank { "tcp" }
         val pathOrService = params["path"] ?: params["serviceName"].orEmpty()
-        val sni = params["sni"] ?: params["host"].orEmpty().ifBlank { host }
+        val sni = params["sni"]?.takeIf { it.isNotBlank() }
+            ?: params["host"]?.takeIf { it.isNotBlank() }
+            ?: host
 
         return VpnServer(
             id = stableId("vless", host, port, name),
@@ -77,7 +111,7 @@ object ServerConfigParser {
     }
 
     private fun parseVmess(raw: String, subscriptionId: String?): VpnServer {
-        val encoded = raw.substringAfter("://").trim()
+        val encoded = raw.substringAfter("://").substringBefore("#").trim()
         val decodedJson = decodeBase64Flexible(encoded)
         val map = mapAdapter.fromJson(decodedJson)
             ?: throw IllegalArgumentException("Invalid VMess JSON payload.")
@@ -112,15 +146,17 @@ object ServerConfigParser {
     }
 
     private fun parseTrojan(raw: String, subscriptionId: String?): VpnServer {
-        val uri = URI(raw)
+        val uri = URI(sanitizeUriForJava(raw))
         val password = urlDecode(uri.rawUserInfo.orEmpty())
-        val host = uri.host?.trim().orEmpty()
+        val host = uri.host?.trim().orEmpty().removeSurrounding("[", "]")
         val port = uri.port.takeIf { it > 0 } ?: 443
         val params = parseQueryParams(uri.rawQuery)
         val security = params["security"]?.lowercase()
         val tlsEnabled = security != "none"
-        val name = urlDecode(uri.rawFragment.orEmpty()).ifBlank { "Trojan · $host" }
-        val sni = params["sni"] ?: params["peer"].orEmpty().ifBlank { host }
+        val name = extractFragment(raw).ifBlank { "Trojan · $host" }
+        val sni = params["sni"]?.takeIf { it.isNotBlank() }
+            ?: params["peer"]?.takeIf { it.isNotBlank() }
+            ?: host
         val transport = params["type"]?.lowercase().orEmpty().ifBlank { "tcp" }
         val path = params["path"] ?: params["serviceName"].orEmpty()
 
@@ -155,7 +191,6 @@ object ServerConfigParser {
         val port: Int
 
         if (mainPart.contains("@")) {
-            // SIP002: base64(method:password)@host:port
             val userInfoRaw = mainPart.substringBefore("@")
             val hostPortRaw = mainPart.substringAfter("@")
             val userInfo = if (userInfoRaw.contains(":")) {
@@ -170,7 +205,6 @@ object ServerConfigParser {
             host = parsedHp.first
             port = parsedHp.second
         } else {
-            // Legacy: base64(method:password@host:port)
             val decoded = decodeBase64Flexible(mainPart)
             require(decoded.contains("@") && decoded.contains(":")) {
                 "Invalid Shadowsocks URI format."
@@ -203,13 +237,13 @@ object ServerConfigParser {
     }
 
     private fun parseSocks5(raw: String, subscriptionId: String?): VpnServer {
-        val uri = URI(raw)
+        val uri = URI(sanitizeUriForJava(raw))
         val userInfo = uri.rawUserInfo?.let { urlDecode(it) }.orEmpty()
         val username = if (userInfo.contains(":")) userInfo.substringBefore(":") else ""
         val password = if (userInfo.contains(":")) userInfo.substringAfter(":") else ""
-        val host = uri.host?.trim().orEmpty()
+        val host = uri.host?.trim().orEmpty().removeSurrounding("[", "]")
         val port = uri.port.takeIf { it > 0 } ?: 1080
-        val name = urlDecode(uri.rawFragment.orEmpty()).ifBlank { "SOCKS5 · $host" }
+        val name = extractFragment(raw).ifBlank { "SOCKS5 · $host" }
 
         return VpnServer(
             id = stableId("socks5", host, port, name),
@@ -259,115 +293,269 @@ object ServerConfigParser {
     }
 
     /**
-     * Generates a clean, strict-TLS Xray-core JSON configuration preview for V2Ray/SS/SOCKS5.
+     * Re-extracts advanced Xray parameters directly from `server.rawConfig` (if present).
+     */
+    fun extractExtraParams(server: VpnServer): V2RayExtraParams {
+        val raw = server.rawConfig.trim()
+        if (raw.isEmpty()) return V2RayExtraParams()
+
+        return runCatching {
+            when (server.protocol) {
+                VpnProtocol.VLESS, VpnProtocol.TROJAN -> {
+                    val uri = URI(sanitizeUriForJava(raw))
+                    val params = parseQueryParams(uri.rawQuery)
+                    V2RayExtraParams(
+                        flow = params["flow"].orEmpty(),
+                        encryption = params["encryption"].orEmpty().ifBlank { "none" },
+                        fingerprint = params["fp"].orEmpty(),
+                        alpn = params["alpn"].orEmpty()
+                            .split(",")
+                            .map { it.trim() }
+                            .filter { it.isNotEmpty() },
+                        wsHost = params["host"].orEmpty(),
+                        headerType = params["headerType"].orEmpty(),
+                        spiderX = params["spx"].orEmpty(),
+                        mode = params["mode"].orEmpty()
+                    )
+                }
+
+                VpnProtocol.VMESS -> {
+                    val encoded = raw.substringAfter("://").substringBefore("#").trim()
+                    val map = mapAdapter.fromJson(decodeBase64Flexible(encoded)) ?: return V2RayExtraParams()
+                    V2RayExtraParams(
+                        fingerprint = map["fp"]?.toString()?.trim().orEmpty(),
+                        alpn = map["alpn"]?.toString().orEmpty()
+                            .split(",")
+                            .map { it.trim() }
+                            .filter { it.isNotEmpty() },
+                        wsHost = map["host"]?.toString()?.trim().orEmpty(),
+                        headerType = map["type"]?.toString()?.trim().orEmpty(),
+                        alterId = map["aid"]?.toString()?.toDoubleOrNull()?.toInt() ?: 0,
+                        vmessSecurity = map["scy"]?.toString()?.trim().orEmpty().ifBlank { "auto" }
+                    )
+                }
+
+                else -> V2RayExtraParams()
+            }
+        }.getOrDefault(V2RayExtraParams())
+    }
+
+    /**
+     * Generates a complete, strict-TLS Xray-core JSON configuration suitable for `libv2ray.aar`.
      * Never emits `allowInsecure: true`.
      */
-    fun buildXrayJson(server: VpnServer, redactSecret: Boolean = true): String {
+    fun buildXrayJson(
+        server: VpnServer,
+        redactSecret: Boolean = true,
+        localSocksPort: Int = 10808
+    ): String {
+        val extra = extractExtraParams(server)
         val displaySecret = if (redactSecret && server.secret.isNotEmpty()) "<REDACTED>" else server.secret
+        val network = when (server.transport.lowercase()) {
+            "websocket" -> "ws"
+            "splithttp" -> "xhttp"
+            "h2" -> "http"
+            "raw" -> "tcp"
+            "" -> "tcp"
+            else -> server.transport.lowercase()
+        }
         val streamSecurity = when {
             server.realityPublicKey.isNotBlank() -> "reality"
             server.tlsEnabled -> "tls"
             else -> "none"
         }
+
         val streamSettings = buildString {
-            append("""      "network": "${escapeJson(server.transport)}", """.trimEnd())
+            append("""      "network": "${escapeJson(network)}",""")
             append("\n")
             append("""      "security": "$streamSecurity"""")
+
             if (streamSecurity == "tls") {
                 append(",\n      \"tlsSettings\": {\n")
-                append("""        "serverName": "${escapeJson(server.sni.ifBlank { server.host })}", """.trimEnd())
+                append("""        "serverName": "${escapeJson(server.sni.ifBlank { server.host })}",""")
                 append("\n")
+                if (extra.fingerprint.isNotBlank()) {
+                    append("""        "fingerprint": "${escapeJson(extra.fingerprint)}",""")
+                    append("\n")
+                }
+                if (extra.alpn.isNotEmpty()) {
+                    val alpnJson = extra.alpn.joinToString(", ") { "\"${escapeJson(it)}\"" }
+                    append("""        "alpn": [$alpnJson],""")
+                    append("\n")
+                }
                 append("""        "allowInsecure": false""")
                 append("\n      }")
             } else if (streamSecurity == "reality") {
                 append(",\n      \"realitySettings\": {\n")
-                append("""        "serverName": "${escapeJson(server.sni)}", """.trimEnd())
+                append("""        "serverName": "${escapeJson(server.sni.ifBlank { server.host })}",""")
                 append("\n")
-                append("""        "publicKey": "${escapeJson(server.realityPublicKey)}", """.trimEnd())
+                append("""        "fingerprint": "${escapeJson(extra.fingerprint.ifBlank { "chrome" })}",""")
+                append("\n")
+                append("""        "publicKey": "${escapeJson(server.realityPublicKey)}",""")
                 append("\n")
                 append("""        "shortId": "${escapeJson(server.realityShortId)}"""")
+                if (extra.spiderX.isNotBlank()) {
+                    append(",\n        \"spiderX\": \"${escapeJson(extra.spiderX)}\"")
+                }
                 append("\n      }")
             }
-            if (server.transport == "ws" && server.pathOrService.isNotBlank()) {
-                append(",\n      \"wsSettings\": {\n")
-                append("""        "path": "${escapeJson(server.pathOrService)}"""")
-                append("\n      }")
-            } else if (server.transport == "grpc" && server.pathOrService.isNotBlank()) {
-                append(",\n      \"grpcSettings\": {\n")
-                append("""        "serviceName": "${escapeJson(server.pathOrService)}"""")
-                append("\n      }")
+
+            when (network) {
+                "ws" -> {
+                    val path = server.pathOrService.ifBlank { "/" }
+                    append(",\n      \"wsSettings\": {\n")
+                    append("""        "path": "${escapeJson(path)}"""")
+                    val wsHost = extra.wsHost.ifBlank { server.sni }
+                    if (wsHost.isNotBlank()) {
+                        append(",\n        \"host\": \"${escapeJson(wsHost)}\"")
+                    }
+                    append("\n      }")
+                }
+
+                "httpupgrade" -> {
+                    val path = server.pathOrService.ifBlank { "/" }
+                    append(",\n      \"httpupgradeSettings\": {\n")
+                    append("""        "path": "${escapeJson(path)}"""")
+                    val hHost = extra.wsHost.ifBlank { server.sni }
+                    if (hHost.isNotBlank()) {
+                        append(",\n        \"host\": \"${escapeJson(hHost)}\"")
+                    }
+                    append("\n      }")
+                }
+
+                "xhttp" -> {
+                    val path = server.pathOrService.ifBlank { "/" }
+                    append(",\n      \"xhttpSettings\": {\n")
+                    append("""        "path": "${escapeJson(path)}"""")
+                    val xHost = extra.wsHost.ifBlank { server.sni }
+                    if (xHost.isNotBlank()) {
+                        append(",\n        \"host\": \"${escapeJson(xHost)}\"")
+                    }
+                    if (extra.mode.isNotBlank()) {
+                        append(",\n        \"mode\": \"${escapeJson(extra.mode)}\"")
+                    }
+                    append("\n      }")
+                }
+
+                "grpc" -> {
+                    append(",\n      \"grpcSettings\": {\n")
+                    append("""        "serviceName": "${escapeJson(server.pathOrService)}"""")
+                    if (extra.mode.equals("multi", ignoreCase = true)) {
+                        append(",\n        \"multiMode\": true")
+                    }
+                    append("\n      }")
+                }
+
+                "tcp" -> {
+                    if (extra.headerType.equals("http", ignoreCase = true)) {
+                        val path = server.pathOrService.ifBlank { "/" }
+                        val hostHeader = extra.wsHost.ifBlank { server.host }
+                        append(",\n      \"tcpSettings\": {\n")
+                        append("""        "header": {
+          "type": "http",
+          "request": {
+            "version": "1.1",
+            "method": "GET",
+            "path": ["${escapeJson(path)}"],
+            "headers": {
+              "Host": ["${escapeJson(hostHeader)}"],
+              "Connection": ["keep-alive"]
+            }
+          }
+        }""")
+                        append("\n      }")
+                    }
+                }
             }
         }
 
-        val outbound = when (server.protocol) {
-            VpnProtocol.VLESS -> """
-  "outbounds": [{
-    "protocol": "vless",
-    "settings": {
-      "vnext": [{
-        "address": "${escapeJson(server.host)}",
-        "port": ${server.port},
-        "users": [{ "id": "${escapeJson(displaySecret)}", "encryption": "none" }]
-      }]
-    },
-    "streamSettings": {
+        val proxyOutbound = when (server.protocol) {
+            VpnProtocol.VLESS -> {
+                val flowPart = if (extra.flow.isNotBlank()) {
+                    """, "flow": "${escapeJson(extra.flow)}""""
+                } else ""
+                """    {
+      "tag": "proxy",
+      "protocol": "vless",
+      "settings": {
+        "vnext": [{
+          "address": "${escapeJson(server.host)}",
+          "port": ${server.port},
+          "users": [{
+            "id": "${escapeJson(displaySecret)}",
+            "encryption": "${escapeJson(extra.encryption)}"$flowPart
+          }]
+        }]
+      },
+      "streamSettings": {
 $streamSettings
-    }
-  }]""".trimIndent()
+      }
+    }"""
+            }
 
-            VpnProtocol.VMESS -> """
-  "outbounds": [{
-    "protocol": "vmess",
-    "settings": {
-      "vnext": [{
-        "address": "${escapeJson(server.host)}",
-        "port": ${server.port},
-        "users": [{ "id": "${escapeJson(displaySecret)}", "security": "auto" }]
-      }]
-    },
-    "streamSettings": {
+            VpnProtocol.VMESS -> """    {
+      "tag": "proxy",
+      "protocol": "vmess",
+      "settings": {
+        "vnext": [{
+          "address": "${escapeJson(server.host)}",
+          "port": ${server.port},
+          "users": [{
+            "id": "${escapeJson(displaySecret)}",
+            "alterId": ${extra.alterId},
+            "security": "${escapeJson(extra.vmessSecurity)}"
+          }]
+        }]
+      },
+      "streamSettings": {
 $streamSettings
-    }
-  }]""".trimIndent()
+      }
+    }"""
 
-            VpnProtocol.TROJAN -> """
-  "outbounds": [{
-    "protocol": "trojan",
-    "settings": {
-      "servers": [{
-        "address": "${escapeJson(server.host)}",
-        "port": ${server.port},
-        "password": "${escapeJson(displaySecret)}"
-      }]
-    },
-    "streamSettings": {
+            VpnProtocol.TROJAN -> """    {
+      "tag": "proxy",
+      "protocol": "trojan",
+      "settings": {
+        "servers": [{
+          "address": "${escapeJson(server.host)}",
+          "port": ${server.port},
+          "password": "${escapeJson(displaySecret)}"
+        }]
+      },
+      "streamSettings": {
 $streamSettings
-    }
-  }]""".trimIndent()
+      }
+    }"""
 
-            VpnProtocol.SHADOWSOCKS -> """
-  "outbounds": [{
-    "protocol": "shadowsocks",
-    "settings": {
-      "servers": [{
-        "address": "${escapeJson(server.host)}",
-        "port": ${server.port},
-        "method": "${escapeJson(server.cipherMethod)}",
-        "password": "${escapeJson(displaySecret)}"
-      }]
-    }
-  }]""".trimIndent()
+            VpnProtocol.SHADOWSOCKS -> """    {
+      "tag": "proxy",
+      "protocol": "shadowsocks",
+      "settings": {
+        "servers": [{
+          "address": "${escapeJson(server.host)}",
+          "port": ${server.port},
+          "method": "${escapeJson(server.cipherMethod)}",
+          "password": "${escapeJson(displaySecret)}"
+        }]
+      }
+    }"""
 
-            VpnProtocol.SOCKS5 -> """
-  "outbounds": [{
-    "protocol": "socks",
-    "settings": {
-      "servers": [{
-        "address": "${escapeJson(server.host)}",
-        "port": ${server.port}
-      }]
-    }
-  }]""".trimIndent()
+            VpnProtocol.SOCKS5 -> {
+                val usersBlock = if (server.username.isNotBlank()) {
+                    """,
+            "users": [{ "user": "${escapeJson(server.username)}", "pass": "${escapeJson(displaySecret)}" }]"""
+                } else ""
+                """    {
+      "tag": "proxy",
+      "protocol": "socks",
+      "settings": {
+        "servers": [{
+          "address": "${escapeJson(server.host)}",
+          "port": ${server.port}$usersBlock
+        }]
+      }
+    }"""
+            }
 
             VpnProtocol.OPENVPN -> return "// OpenVPN uses .ovpn profile via ics-openvpn core."
         }
@@ -375,15 +563,78 @@ $streamSettings
         return """
 {
   "log": { "loglevel": "warning" },
+  "dns": {
+    "servers": ["1.1.1.1", "8.8.8.8"]
+  },
   "inbounds": [{
-    "port": 10808,
+    "tag": "socks-in",
+    "port": $localSocksPort,
     "listen": "127.0.0.1",
     "protocol": "socks",
-    "settings": { "udp": true }
+    "settings": {
+      "auth": "noauth",
+      "udp": true
+    },
+    "sniffing": {
+      "enabled": true,
+      "destOverride": ["http", "tls", "quic"]
+    }
   }],
-$outbound
+  "outbounds": [
+$proxyOutbound,
+    {
+      "tag": "direct",
+      "protocol": "freedom"
+    },
+    {
+      "tag": "block",
+      "protocol": "blackhole"
+    }
+  ],
+  "routing": {
+    "domainStrategy": "AsIs",
+    "rules": [
+      {
+        "type": "field",
+        "ip": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "::1/128", "fc00::/7", "fe80::/10"],
+        "outboundTag": "direct"
+      }
+    ]
+  }
 }
         """.trimIndent()
+    }
+
+    /**
+     * Resolves ISO 2-letter country code from Unicode flag emoji (e.g. 🇩🇪 -> DE),
+     * explicit 2-letter code, or common English country/city names (e.g. "Germany 2" -> DE).
+     */
+    fun extractCountryCode(name: String): String {
+        // 1. Check Unicode regional indicator flag emojis (U+1F1E6..U+1F1FF)
+        val codePoints = name.codePoints().toArray()
+        for (i in 0 until codePoints.size - 1) {
+            val first = codePoints[i]
+            val second = codePoints[i + 1]
+            if (first in 0x1F1E6..0x1F1FF && second in 0x1F1E6..0x1F1FF) {
+                val c1 = ('A'.code + (first - 0x1F1E6)).toChar()
+                val c2 = ('A'.code + (second - 0x1F1E6)).toChar()
+                return "$c1$c2"
+            }
+        }
+        // 2. Check explicit 2-letter ISO tokens
+        val isoMatch = Regex(
+            """\b(DE|NL|FI|SE|FR|GB|UK|US|CA|CH|AT|TR|JP|SG|AE|PL|IT|ES|RO|NO|DK|CZ|RU|IE|BE)\b""",
+            RegexOption.IGNORE_CASE
+        ).find(name)
+        if (isoMatch != null) {
+            return isoMatch.value.uppercase().let { if (it == "UK") "GB" else it }
+        }
+        // 3. Check common English country/city keywords
+        val lower = name.lowercase()
+        COUNTRY_NAME_TO_ISO.entries.firstOrNull { (keyword, _) -> lower.contains(keyword) }?.let {
+            return it.value
+        }
+        return ""
     }
 
     private fun looksLikeOpenVpn(input: String): Boolean {
@@ -410,6 +661,14 @@ $outbound
         }
     }
 
+    private fun sanitizeUriForJava(raw: String): String {
+        // Strip fragment before java.net.URI parsing so spaces/emojis in #Name never throw URISyntaxException
+        return raw.substringBefore("#").trim()
+    }
+
+    private fun extractFragment(raw: String): String =
+        if (raw.contains("#")) urlDecode(raw.substringAfter("#").trim()) else ""
+
     private fun parseQueryParams(rawQuery: String?): Map<String, String> {
         if (rawQuery.isNullOrBlank()) return emptyMap()
         return rawQuery.split("&")
@@ -434,13 +693,7 @@ $outbound
             else -> normalized
         }
         val bytes = Base64.getDecoder().decode(padded)
-        return String(bytes, StandardCharsets.UTF_8)
-    }
-
-    private fun extractCountryCode(name: String): String {
-        val match = Regex("""\b(DE|NL|FI|SE|FR|GB|UK|US|CA|CH|AT|TR|JP|SG|AE|PL|IT|ES|RO|NO|DK|CZ)\b""", RegexOption.IGNORE_CASE)
-            .find(name)
-        return match?.value?.uppercase()?.let { if (it == "UK") "GB" else it } ?: ""
+        return String(bytes, Charsets.UTF_8)
     }
 
     private fun stableId(prefix: String, host: String, port: Int, name: String): String =

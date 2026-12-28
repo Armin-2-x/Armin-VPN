@@ -171,13 +171,13 @@
 
     <!-- Engines Diagnostics -->
     <string name="engines_title">Protocol Modules</string>
-    <string name="engines_subtitle">ArminVPN separates protocol engines cleanly from the UI and VpnService layer. No fake connection state is ever shown when a native core binary is absent.</string>
+    <string name="engines_subtitle">Embedded Xray-core (VLESS · VMess · Trojan · Shadowsocks) and hev-socks5-tunnel (SOCKS5) are linked in this build. OpenVPN still requires attaching the separate ics-openvpn module.</string>
     <string name="engines_parser_ready">Parser &amp; Validator</string>
     <string name="engines_probe_ready">Real Reachability Probe</string>
     <string name="engines_core_status">Native Tunnel Core</string>
     <string name="engines_ready">Ready</string>
     <string name="engines_missing">Attach Core Binary</string>
-    <string name="engines_integration_note">Integration instructions for libv2ray.aar, ics-openvpn, shadowsocks-rust, and hev-socks5-tunnel are provided in docs/NATIVE_CORES.md.</string>
+    <string name="engines_integration_note">libv2ray.aar (v26.12.22) and com.zaneschepke:hevtunnel:1.0.1 are bundled. OpenVPN integration details remain in docs/NATIVE_CORES.md.</string>
 
     <!-- Notification -->
     <string name="notif_channel_name">VPN Connection Status</string>

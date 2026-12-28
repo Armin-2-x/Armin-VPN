@@ -58,6 +58,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -69,11 +70,13 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
@@ -85,6 +88,7 @@ import com.example.ui.theme.ArminMonoStyle
 import com.example.ui.util.formatBytes
 import com.example.ui.util.formatDuration
 import com.example.ui.util.formatSpeed
+import com.example.vpn.config.ServerConfigParser
 
 @Composable
 fun HomeScreen(
@@ -280,13 +284,17 @@ fun HomeScreen(
                 modifier = Modifier.testTag("home_status_label")
             )
             Spacer(modifier = Modifier.height(6.dp))
-            Text(
-                text = statusSubtitle,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = TextAlign.Center,
-                modifier = Modifier.padding(horizontal = 12.dp)
-            )
+            CompositionLocalProvider(
+                LocalLayoutDirection provides if (isWarning || isError) LayoutDirection.Ltr else LocalLayoutDirection.current
+            ) {
+                Text(
+                    text = statusSubtitle,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.padding(horizontal = 12.dp)
+                )
+            }
 
             Spacer(modifier = Modifier.height(24.dp))
 
@@ -499,9 +507,11 @@ fun HomeScreen(
 
             Spacer(modifier = Modifier.height(14.dp))
 
-            // Honest Native Core Architecture Notice (shown when core missing or user wants transparency)
-            val missingAnyCore = uiState.engineStatuses.any { !it.nativeCoreBundled }
-            AnimatedVisibility(visible = isWarning || missingAnyCore) {
+            // Show core notice only if the selected server's protocol lacks an embedded core or triggered CoreUnavailable
+            val selectedMissingCore = uiState.selectedServer?.let { srv ->
+                uiState.engineStatuses.firstOrNull { it.protocolGroup == srv.protocol.group }?.nativeCoreBundled == false
+            } == true
+            AnimatedVisibility(visible = isWarning || selectedMissingCore) {
                 Surface(
                     shape = MaterialTheme.shapes.large,
                     color = if (isWarning) {
@@ -718,8 +728,11 @@ private fun SelectedServerCard(
                 modifier = Modifier.size(46.dp)
             ) {
                 Box(contentAlignment = Alignment.Center) {
+                    val code = remember(server.countryCode, server.name) {
+                        server.countryCode.ifBlank { ServerConfigParser.extractCountryCode(server.name) }.ifBlank { "--" }
+                    }
                     Text(
-                        text = server.countryCode.ifBlank { "--" }.uppercase(),
+                        text = code.uppercase(),
                         style = ArminMonoStyle.copy(fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
                         color = MaterialTheme.colorScheme.primary
                     )
@@ -740,22 +753,24 @@ private fun SelectedServerCard(
                     overflow = TextOverflow.Ellipsis
                 )
                 Spacer(modifier = Modifier.height(2.dp))
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text(
-                        text = server.protocol.displayName,
-                        style = ArminMonoStyle.copy(fontSize = 11.sp),
-                        color = MaterialTheme.colorScheme.secondary
-                    )
-                    Text(
-                        text = "${server.host}:${server.port}",
-                        style = ArminMonoStyle.copy(fontSize = 11.sp),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = server.protocol.displayName,
+                            style = ArminMonoStyle.copy(fontSize = 11.sp),
+                            color = MaterialTheme.colorScheme.secondary
+                        )
+                        Text(
+                            text = "${server.host}:${server.port}",
+                            style = ArminMonoStyle.copy(fontSize = 11.sp),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
             Spacer(modifier = Modifier.width(8.dp))
@@ -813,18 +828,22 @@ private fun TelemetryCell(
             )
         }
         Spacer(modifier = Modifier.height(6.dp))
-        Text(
-            text = value,
-            style = ArminMonoStyle.copy(fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
-            color = MaterialTheme.colorScheme.onSurface,
-            maxLines = 1
-        )
-        Text(
-            text = subValue,
-            style = ArminMonoStyle.copy(fontSize = 11.sp),
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 1
-        )
+        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(
+                    text = value,
+                    style = ArminMonoStyle.copy(fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1
+                )
+                Text(
+                    text = subValue,
+                    style = ArminMonoStyle.copy(fontSize = 11.sp),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1
+                )
+            }
+        }
     }
 }
 

@@ -88,4 +88,30 @@ class ServerConfigTest {
         assertEquals("FI", valid.countryCode)
         assertTrue(ServerConfigValidator.validate(valid).isValid)
     }
+
+    @Test
+    fun `extract country code from flag emoji and country names`() {
+        assertEquals("DE", ServerConfigParser.extractCountryCode("\uD83C\uDDE9\uD83C\uDDEA Germany 2"))
+        assertEquals("NL", ServerConfigParser.extractCountryCode("Amsterdam Fast"))
+        assertEquals("FI", ServerConfigParser.extractCountryCode("Finland Node"))
+    }
+
+    @Test
+    fun `build full xray reality vision json from vless uri`() {
+        val uri = "vless://123e4567-e89b-12d3-a456-426614174000@ro97ii.example.net:443?security=reality&encryption=none&pbk=TESTPUBKEY123&fp=chrome&type=tcp&flow=xtls-rprx-vision&sni=www.cloudflare.com&sid=abcd1234#\uD83C\uDDE9\uD83C\uDDEA%20Germany%202"
+        val parsed = ServerConfigParser.parse(uri).getOrThrow()
+        assertEquals("DE", parsed.countryCode)
+        assertEquals("ro97ii.example.net", parsed.host)
+        assertTrue(ServerConfigValidator.validate(parsed).isValid)
+
+        val fullJson = ServerConfigParser.buildXrayJson(parsed, redactSecret = false, localSocksPort = 10808)
+        assertTrue(fullJson.contains("\"flow\": \"xtls-rprx-vision\""))
+        assertTrue(fullJson.contains("\"security\": \"reality\""))
+        assertTrue(fullJson.contains("\"fingerprint\": \"chrome\""))
+        assertTrue(fullJson.contains("\"publicKey\": \"TESTPUBKEY123\""))
+        assertTrue(fullJson.contains("\"shortId\": \"abcd1234\""))
+        assertTrue(fullJson.contains("\"tag\": \"proxy\""))
+        assertTrue(fullJson.contains("\"tag\": \"direct\""))
+        assertTrue(fullJson.contains("\"port\": 10808"))
+    }
 }
