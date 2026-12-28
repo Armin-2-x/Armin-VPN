@@ -1,0 +1,6 @@
+{
+  "name": "ArminVPN",
+  "description": "Modular Android VPN client with V2Ray, Shadowsocks, OpenVPN, and SOCKS5 support, encrypted local storage, real latency checks, and Persian RTL / English LTR UI.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,30 @@
+services:
+  arminvpn-api:
+    build: .
+    restart: unless-stopped
+    environment:
+      ARMINVPN_ADMIN_KEY: ${ARMINVPN_ADMIN_KEY}
+      ARMINVPN_PROVIDER_NAME: ${ARMINVPN_PROVIDER_NAME:-ArminVPN Infrastructure}
+      ARMINVPN_DB_PATH: /data/arminvpn.db
+    volumes:
+      - arminvpn_data:/data
+    expose:
+      - "8080"
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - arminvpn-api
+
+volumes:
+  arminvpn_data:
+  caddy_data:
+  caddy_config:
