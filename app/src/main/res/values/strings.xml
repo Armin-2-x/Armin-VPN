@@ -177,7 +177,7 @@
     <string name="engines_core_status">هسته تونل بومی</string>
     <string name="engines_ready">فعال</string>
     <string name="engines_missing">نیازمند اتصال کتابخانه</string>
-    <string name="engines_integration_note">هسته libv2ray.aar (نسخه v26.12.22) و com.zaneschepke:hevtunnel:1.0.1 متصل هستند. راهنمای اتصال OpenVPN در docs/NATIVE_CORES.md قرار دارد.</string>
+    <string name="engines_integration_note">هسته io.github.toolshubofficial:libxray:26.12.22 و com.zaneschepke:hevtunnel:1.0.1 از Maven Central متصل هستند. راهنمای اتصال OpenVPN در docs/NATIVE_CORES.md قرار دارد.</string>
 
     <!-- Notification -->
     <string name="notif_channel_name">وضعیت اتصال VPN</string>

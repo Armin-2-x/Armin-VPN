@@ -7,10 +7,10 @@ import com.example.core.model.VpnProtocol
 import com.example.core.model.VpnServer
 import com.example.vpn.config.ServerConfigParser
 import com.example.vpn.config.ServerConfigValidator
+import libXray.DialerController
+import libXray.LibXray
 import org.amnezia.awg.hevtunnel.TProxyService
-import libv2ray.CoreCallbackHandler
-import libv2ray.CoreController
-import libv2ray.Libv2ray
+import org.json.JSONObject
 import java.io.File
 import java.net.Socket
 
@@ -58,16 +58,101 @@ interface VpnProtocolAdapter {
     suspend fun start(server: VpnServer, env: TunnelEnvironment): EngineStartResult
 }
 
+/**
+ * Runtime wrapper around Maven Central `io.github.toolshubofficial:libxray:26.12.22` (XTLS/libXray)
+ * paired with `com.zaneschepke:hevtunnel:1.0.1` (`hev-socks5-tunnel`).
+ */
 private object XrayRuntime {
-    @Volatile
-    private var initialized = false
 
-    @Synchronized
-    fun ensureInitialized(filesDir: File) {
-        if (!initialized) {
-            Libv2ray.initCoreEnv(filesDir.absolutePath, "")
-            initialized = true
+    private fun invokeXray(method: String, payload: JSONObject = JSONObject()): JSONObject {
+        val request = JSONObject().apply {
+            put("apiVersion", LibXray.LibXrayAPIVersion)
+            put("method", method)
+            put("payload", payload)
         }
+        val rawResponse = LibXray.invoke(request.toString())
+        return JSONObject(rawResponse)
+    }
+
+    private fun buildConfigWithFallback(server: VpnServer, localSocksPort: Int): String {
+        // First build our strict-TLS Xray JSON (preserves Reality, Vision, uTLS fp, ALPN, WS/gRPC/HTTPUpgrade/XHTTP).
+        val customJson = ServerConfigParser.buildXrayJson(
+            server = server,
+            redactSecret = false,
+            localSocksPort = localSocksPort
+        )
+        val primaryTest = runCatching {
+            invokeXray("testXray", JSONObject().put("xrayJson", customJson))
+        }.getOrNull()
+        if (primaryTest?.optBoolean("success", false) == true) {
+            return customJson
+        }
+        val primaryError = primaryTest?.optString("error").orEmpty()
+
+        // If rawConfig is a share link, fall back to XTLS's official converter while still enforcing strict TLS.
+        val raw = server.rawConfig.trim()
+        val isShareLink = raw.startsWith("vless://", ignoreCase = true) ||
+            raw.startsWith("vmess://", ignoreCase = true) ||
+            raw.startsWith("trojan://", ignoreCase = true) ||
+            raw.startsWith("ss://", ignoreCase = true)
+        if (isShareLink) {
+            val convertedRes = runCatching {
+                invokeXray("convertShareLinksToXrayJson", JSONObject().put("text", raw))
+            }.getOrNull()
+            if (convertedRes?.optBoolean("success", false) == true) {
+                val rawConverted = convertedRes.opt("data")?.toString().orEmpty()
+                val patched = ensureLocalSocksInboundAndStrictTls(rawConverted, localSocksPort)
+                if (patched != null) {
+                    val fallbackTest = runCatching {
+                        invokeXray("testXray", JSONObject().put("xrayJson", patched))
+                    }.getOrNull()
+                    if (fallbackTest?.optBoolean("success", false) == true) {
+                        return patched
+                    }
+                }
+            }
+        }
+
+        if (primaryError.isNotBlank()) {
+            throw IllegalStateException("Xray config validation failed: $primaryError")
+        }
+        return customJson
+    }
+
+    private fun ensureLocalSocksInboundAndStrictTls(jsonText: String, localSocksPort: Int): String? {
+        if (jsonText.isBlank()) return null
+        return runCatching {
+            val root = JSONObject(jsonText)
+            // Never permit allowInsecure: true even in converted fallback configs.
+            if (jsonText.contains("\"allowInsecure\":true") || jsonText.contains("\"allowInsecure\": true")) {
+                return@runCatching null
+            }
+            val socksInbound = JSONObject()
+                .put("tag", "socks-in")
+                .put("port", localSocksPort)
+                .put("listen", "127.0.0.1")
+                .put("protocol", "socks")
+                .put(
+                    "settings",
+                    JSONObject()
+                        .put("auth", "noauth")
+                        .put("udp", true)
+                )
+                .put(
+                    "sniffing",
+                    JSONObject()
+                        .put("enabled", true)
+                        .put("destOverride", org.json.JSONArray(listOf("http", "tls", "quic")))
+                )
+            root.put("inbounds", org.json.JSONArray().put(socksInbound))
+            if (!root.has("dns")) {
+                root.put(
+                    "dns",
+                    JSONObject().put("servers", org.json.JSONArray(listOf("1.1.1.1", "8.8.8.8")))
+                )
+            }
+            root.toString()
+        }.getOrNull()
     }
 
     fun startXrayWithHevTunnel(
@@ -75,27 +160,31 @@ private object XrayRuntime {
         env: TunnelEnvironment,
         localSocksPort: Int = 10808
     ): EngineStartResult {
-        ensureInitialized(env.appFilesDir)
-
-        val configJson = ServerConfigParser.buildXrayJson(
-            server = server,
-            redactSecret = false,
-            localSocksPort = localSocksPort
-        )
-
-        val callback = object : CoreCallbackHandler {
-            override fun startup(): Long = 0L
-            override fun shutdown(): Long = 0L
-            override fun onEmitStatus(code: Long, status: String?): Long = 0L
+        // Register kernel socket protection so Xray's own outbound traffic never loops back into TUN.
+        runCatching {
+            LibXray.registerDialerController(object : DialerController {
+                override fun protectFd(fd: Long): Boolean = env.protectFd(fd.toInt())
+            })
         }
 
-        val controller: CoreController = Libv2ray.newCoreController(callback)
-        try {
-            // Pass tunFd = 0 so Xray runs as a local SOCKS5 core while hev-socks5-tunnel owns the Android TUN fd.
-            controller.startLoop(configJson, 0)
-        } catch (e: Exception) {
-            runCatching { controller.stopLoop() }
-            return EngineStartResult.Failed(e.message ?: "Xray-core failed to start")
+        // Clean up any stale Xray instance before starting fresh.
+        runCatching { invokeXray("stopXray") }
+
+        val configJson = try {
+            buildConfigWithFallback(server, localSocksPort)
+        } catch (e: Throwable) {
+            return EngineStartResult.Failed(e.message ?: "Invalid Xray configuration")
+        }
+
+        val startRes = runCatching {
+            invokeXray("runXray", JSONObject().put("xrayJson", configJson))
+        }.getOrElse { err ->
+            return EngineStartResult.Failed(err.message ?: "libXray invoke failed")
+        }
+
+        if (!startRes.optBoolean("success", false)) {
+            val errorText = startRes.optString("error").ifBlank { "Xray-core failed to start" }
+            return EngineStartResult.Failed(errorText)
         }
 
         val tunPfd = env.establishTun(
@@ -106,7 +195,7 @@ private object XrayRuntime {
             mtu = 1500
         )
         if (tunPfd == null) {
-            runCatching { controller.stopLoop() }
+            runCatching { invokeXray("stopXray") }
             return EngineStartResult.Failed("Failed to create Android VPN TUN interface")
         }
 
@@ -126,7 +215,7 @@ private object XrayRuntime {
                 override fun stop() {
                     runCatching { TProxyService.TProxyStopService() }
                     runCatching { tunPfd.close() }
-                    runCatching { controller.stopLoop() }
+                    runCatching { invokeXray("stopXray") }
                     runCatching { hevConfigFile.delete() }
                 }
 
@@ -134,14 +223,17 @@ private object XrayRuntime {
                     val stats = TProxyService.TProxyGetStats() ?: return@runCatching null
                     // hev-socks5-tunnel returns [txPackets, txBytes, rxPackets, rxBytes]
                     if (stats.size >= 4) {
-                        NativeTrafficCounters(txBytes = stats[1].coerceAtLeast(0L), rxBytes = stats[3].coerceAtLeast(0L))
+                        NativeTrafficCounters(
+                            txBytes = stats[1].coerceAtLeast(0L),
+                            rxBytes = stats[3].coerceAtLeast(0L)
+                        )
                     } else null
                 }.getOrNull()
             })
         } catch (e: Throwable) {
             runCatching { TProxyService.TProxyStopService() }
             runCatching { tunPfd.close() }
-            runCatching { controller.stopLoop() }
+            runCatching { invokeXray("stopXray") }
             runCatching { hevConfigFile.delete() }
             EngineStartResult.Failed(e.message ?: "Tunnel bridge error")
         }
@@ -182,16 +274,16 @@ private fun yamlQuote(value: String): String =
     "'" + value.replace("'", "''") + "'"
 
 /**
- * Real V2Ray / Xray engine (VLESS, VMess, Trojan) backed by bundled `libv2ray.aar` (v26.12.22)
- * + `com.wgtunnel:hevtunnel:1.14.7`.
+ * Real V2Ray / Xray engine (VLESS, VMess, Trojan) backed by Maven Central
+ * `io.github.toolshubofficial:libxray:26.12.22` + `com.zaneschepke:hevtunnel:1.0.1`.
  */
 class V2RayProtocolAdapter : VpnProtocolAdapter {
     override val group = ProtocolGroup.V2RAY
     override val supportedProtocols = setOf(VpnProtocol.VLESS, VpnProtocol.VMESS, VpnProtocol.TROJAN)
-    override val requiredArtifact = "libv2ray.aar (v26.12.22) + hevtunnel (1.0.1)"
+    override val requiredArtifact = "io.github.toolshubofficial:libxray:26.12.22 + hevtunnel:1.0.1"
 
     override fun isNativeCoreBundled(): Boolean =
-        isClassPresent("libv2ray.Libv2ray") && isClassPresent("org.amnezia.awg.hevtunnel.TProxyService")
+        isClassPresent("libXray.LibXray") && isClassPresent("org.amnezia.awg.hevtunnel.TProxyService")
 
     override fun status(): ProtocolEngineStatus = ProtocolEngineStatus(
         protocolGroup = group,
@@ -200,7 +292,7 @@ class V2RayProtocolAdapter : VpnProtocolAdapter {
         realProbeSupported = true,
         nativeCoreBundled = isNativeCoreBundled(),
         requiredArtifact = requiredArtifact,
-        technicalNote = "Powered by embedded Xray-core (libv2ray.aar v26.12.22) + hev-socks5-tunnel with strict TLS verification."
+        technicalNote = "Powered by Maven Central XTLS/libXray (26.12.22) + hev-socks5-tunnel with DialerController socket protection and strict TLS."
     )
 
     override suspend fun start(server: VpnServer, env: TunnelEnvironment): EngineStartResult {
@@ -219,15 +311,15 @@ class V2RayProtocolAdapter : VpnProtocolAdapter {
 }
 
 /**
- * Real Shadowsocks (SIP002 / AEAD / 2022) engine powered by embedded Xray-core + hev-socks5-tunnel.
+ * Real Shadowsocks (SIP002 / AEAD / 2022) engine powered by XTLS/libXray + hev-socks5-tunnel.
  */
 class ShadowsocksProtocolAdapter : VpnProtocolAdapter {
     override val group = ProtocolGroup.SHADOWSOCKS
     override val supportedProtocols = setOf(VpnProtocol.SHADOWSOCKS)
-    override val requiredArtifact = "libv2ray.aar (Shadowsocks AEAD/2022) + hevtunnel"
+    override val requiredArtifact = "io.github.toolshubofficial:libxray:26.12.22 + hevtunnel:1.0.1"
 
     override fun isNativeCoreBundled(): Boolean =
-        isClassPresent("libv2ray.Libv2ray") && isClassPresent("org.amnezia.awg.hevtunnel.TProxyService")
+        isClassPresent("libXray.LibXray") && isClassPresent("org.amnezia.awg.hevtunnel.TProxyService")
 
     override fun status(): ProtocolEngineStatus = ProtocolEngineStatus(
         protocolGroup = group,
@@ -236,7 +328,7 @@ class ShadowsocksProtocolAdapter : VpnProtocolAdapter {
         realProbeSupported = true,
         nativeCoreBundled = isNativeCoreBundled(),
         requiredArtifact = requiredArtifact,
-        technicalNote = "Powered by embedded Xray-core + hev-socks5-tunnel. Weak ciphers (rc4, none) are blocked."
+        technicalNote = "Powered by embedded XTLS/libXray + hev-socks5-tunnel. Weak ciphers (rc4, none) are blocked."
     )
 
     override suspend fun start(server: VpnServer, env: TunnelEnvironment): EngineStartResult {
@@ -291,7 +383,7 @@ class OpenVpnProtocolAdapter : VpnProtocolAdapter {
 }
 
 /**
- * Real full-device SOCKS5 tunnel powered directly by `com.wgtunnel:hevtunnel:1.14.7`.
+ * Real full-device SOCKS5 tunnel powered directly by `com.zaneschepke:hevtunnel:1.0.1`.
  */
 class Socks5ProtocolAdapter : VpnProtocolAdapter {
     override val group = ProtocolGroup.SOCKS5
@@ -355,7 +447,10 @@ class Socks5ProtocolAdapter : VpnProtocolAdapter {
                 override fun readTrafficCounters(): NativeTrafficCounters? = runCatching {
                     val stats = TProxyService.TProxyGetStats() ?: return@runCatching null
                     if (stats.size >= 4) {
-                        NativeTrafficCounters(txBytes = stats[1].coerceAtLeast(0L), rxBytes = stats[3].coerceAtLeast(0L))
+                        NativeTrafficCounters(
+                            txBytes = stats[1].coerceAtLeast(0L),
+                            rxBytes = stats[3].coerceAtLeast(0L)
+                        )
                     } else null
                 }.getOrNull()
             })

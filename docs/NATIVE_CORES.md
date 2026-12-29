@@ -6,10 +6,10 @@ ArminVPN enforces a strict **zero-simulation** contract: the UI and `ArminVpnSer
 
 | Protocol | Config Parser & Strict Validator | Real Reachability Probe | Native L3 Tunnel Core |
 |---|---|---|---|
-| VLESS / VMess / Trojan | Implemented (`ServerConfigParser`, `ServerConfigValidator`) | Real TCP + TLS SNI/hostname check | Attach `libv2ray.aar` + `hev-socks5-tunnel` |
-| Shadowsocks (AEAD / 2022) | Implemented (SIP002 + legacy, blocks weak ciphers) | Real TCP reachability check | Attach `libsslocal.so` + `hev-socks5-tunnel` |
-| OpenVPN (`.ovpn`) | Implemented (CA/remote/cipher/auth validation) | Real TCP reachability (UDP requires core) | Attach `ics-openvpn` core module |
-| SOCKS5 (RFC 1928 / 1929) | Implemented | Real RFC 1928/1929 auth handshake | Attach `libhev-socks5-tunnel.so` |
+| VLESS / VMess / Trojan | Implemented (`ServerConfigParser`, `ServerConfigValidator`) | Real TCP + TLS SNI/hostname check | **Bundled** via `io.github.toolshubofficial:libxray:26.12.22` + `com.zaneschepke:hevtunnel:1.0.1` |
+| Shadowsocks (AEAD / 2022) | Implemented (SIP002 + legacy, blocks weak ciphers) | Real TCP reachability check | **Bundled** via `io.github.toolshubofficial:libxray:26.12.22` + `com.zaneschepke:hevtunnel:1.0.1` |
+| OpenVPN (`.ovpn`) | Implemented (CA/remote/cipher/auth validation) | Real TCP reachability (UDP requires core) | Pending — attach `ics-openvpn` core module |
+| SOCKS5 (RFC 1928 / 1929) | Implemented | Real RFC 1928/1929 auth handshake | **Bundled** via `com.zaneschepke:hevtunnel:1.0.1` |
 
 ## Wiring Each Core
 
@@ -19,20 +19,17 @@ All adapters implement `com.example.vpn.engine.VpnProtocolAdapter` and receive a
 2. **`protectSocket(socket: Socket): Boolean`** — prevents routing loops on outbound VPN sockets.
 3. **`protectFd(fd: Int): Boolean`** — protects native Go/Rust/C socket descriptors.
 
-### 1. V2Ray / Xray (`V2RayProtocolAdapter`)
-- Build or obtain `libv2ray.aar` from `2dust/AndroidLibXrayLite` (Go mobile build) and place it in `app/libs/libv2ray.aar`.
-- Add `implementation(files("libs/libv2ray.aar"))` in `app/build.gradle.kts`.
-- Use `ServerConfigParser.buildXrayJson(server, redactSecret = false)` to feed the local Xray instance (listening on `127.0.0.1:10808`).
-- Route the Android TUN fd from `env.establishTun(...)` into `127.0.0.1:10808` via `hev-socks5-tunnel`.
+### 1. V2Ray / Xray & Shadowsocks (`V2RayProtocolAdapter`, `ShadowsocksProtocolAdapter`)
+- Linked directly from Maven Central in `app/build.gradle.kts`:
+  - `implementation("io.github.toolshubofficial:libxray:26.12.22")` (`XTLS/libXray`, MIT, `minSdk 21`, `arm64-v8a` / `armeabi-v7a` / `x86` / `x86_64`)
+  - `implementation("com.zaneschepke:hevtunnel:1.0.1")` (`hev-socks5-tunnel`, `minSdk 24`)
+- Registers `libXray.DialerController` so every outbound descriptor calls `env.protectFd(fd.toInt())` and never loops back through TUN.
+- Uses `ServerConfigParser.buildXrayJson(server, redactSecret = false)` (strict TLS, IP-CIDR private LAN bypass without `geoip`/`geosite` asset dependencies), validates via `testXray`, and safely falls back to `convertShareLinksToXrayJson` only if `allowInsecure: true` is absent.
+- Bridges the Android TUN descriptor from `env.establishTun(...)` into loopback `127.0.0.1:10808` via `org.amnezia.awg.hevtunnel.TProxyService` and reads live packet counters from `TProxyGetStats()`.
 
-### 2. Shadowsocks (`ShadowsocksProtocolAdapter`)
-- Integrate `shadowsocks-rust` (`sslocal`) compiled via Android NDK for `arm64-v8a` and `armeabi-v7a` as `libsslocal.so` in `app/src/main/jniLibs/<abi>/`.
-- Start `sslocal` bound to a local loopback SOCKS5 port, call `protectFd` on outbound sockets, and bridge TUN traffic using `hev-socks5-tunnel`.
-
-### 3. OpenVPN (`OpenVpnProtocolAdapter`)
+### 2. OpenVPN (`OpenVpnProtocolAdapter`)
 - Include the maintained `schwabe/ics-openvpn` core library module as a Gradle subproject.
 - Pass the validated `.ovpn` payload from `server.rawConfig` (decrypted in memory from Room) to `OpenVPNThread` / `LaunchVPN` service binder.
 
-### 4. SOCKS5 (`Socks5ProtocolAdapter`)
-- Compile `heiher/hev-socks5-tunnel` with the Android NDK and place `libhev-socks5-tunnel.so` in `app/src/main/jniLibs/<abi>/`.
-- Pass `tunFd.fd` from `env.establishTun(...)` and the server host/port/credentials into the native YAML config.
+### 3. SOCKS5 (`Socks5ProtocolAdapter`)
+- Uses `com.zaneschepke:hevtunnel:1.0.1` (`org.amnezia.awg.hevtunnel.TProxyService`) directly against the validated SOCKS5 host, port, and optional RFC 1929 credentials.

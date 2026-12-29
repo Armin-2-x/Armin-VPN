@@ -341,7 +341,7 @@ object ServerConfigParser {
     }
 
     /**
-     * Generates a complete, strict-TLS Xray-core JSON configuration suitable for `libv2ray.aar`.
+     * Generates a complete, strict-TLS Xray-core JSON configuration suitable for XTLS/libXray.
      * Never emits `allowInsecure: true`.
      */
     fun buildXrayJson(

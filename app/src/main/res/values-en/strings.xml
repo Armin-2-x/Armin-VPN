@@ -177,7 +177,7 @@
     <string name="engines_core_status">Native Tunnel Core</string>
     <string name="engines_ready">Ready</string>
     <string name="engines_missing">Attach Core Binary</string>
-    <string name="engines_integration_note">libv2ray.aar (v26.12.22) and com.zaneschepke:hevtunnel:1.0.1 are bundled. OpenVPN integration details remain in docs/NATIVE_CORES.md.</string>
+    <string name="engines_integration_note">io.github.toolshubofficial:libxray:26.12.22 and com.zaneschepke:hevtunnel:1.0.1 are linked from Maven Central. OpenVPN integration details remain in docs/NATIVE_CORES.md.</string>
 
     <!-- Notification -->
     <string name="notif_channel_name">VPN Connection Status</string>
